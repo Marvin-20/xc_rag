@@ -1,4 +1,5 @@
 import os
+import glob
 import json
 from vllm import LLM
 from PIL import Image
@@ -11,7 +12,11 @@ import fitz  # PyMuPDF
 def extract_blocks_to_markdown(extracted_blocks):
     """
     将提取的 blocks 转换为 Markdown 格式
-    支持多级标题识别（如 1, 1.1, 1.1.1）
+    只处理大模型返回的 type='title' 且以数字编号开头的内容
+    其他所有内容都当做正文处理
+    保留数字序号
+    单独一行的序号（如 3.1）也是标题
+    以"附录"开头的内容也是标题
     """
     md_content = ""
     
@@ -19,42 +24,86 @@ def extract_blocks_to_markdown(extracted_blocks):
         block_type = block.get('type', '')
         content = block.get('content', '')
         
-        if block_type == 'title':
-            # 检测多级标题编号（如 1, 1.1, 1.1.1）
+        if content is None:
+            continue
+            
+        # 跳过 page_number 和 header 类型
+        if block_type in ['page_number', 'header']:
+            continue
+            
+        # 检测是否为标题
+        is_title = False
+        title_level = None
+        title_text = ""
+        
+        # 1. type='title' 且以数字编号开头的内容
+        if block_type == 'title' or "text":
             import re
-            title_pattern = r'^(\d+(?:\.\d+)*)\s*(.+)$'
+            # 修改正则表达式，避免匹配日期格式（如 2023-09-01）
+            # 要求数字后面只能是点号和空格，不能是连字符
+            title_pattern = r'^(\d+(?:\.\d+)*)(?:\s*(.+))?$'
             match = re.match(title_pattern, content.strip())
             
             if match:
                 numbering = match.group(1)
-                title_text = match.group(2)
-                # 根据编号的层级确定 Markdown 标题级别
-                level = numbering.count('.') + 1
-                # 限制最大标题级别为 6
-                level = min(level, 6)
-                md_content += f"{'#' * level} {title_text}\n\n"
+                title_text = match.group(2) if match.group(2) else ""
+                
+                # 额外检查：避免匹配日期
+                should_skip = False
+                
+                # 检查是否包含时间/印刷相关词汇
+                time_keywords = ['年', '月',"发布","实施",")"]
+                for keyword in time_keywords:
+                    if keyword in content.strip():
+                        should_skip = True
+                        break
+                
+                if not should_skip:
+                    is_title = True
+                    
+                    # 根据编号的层级确定 Markdown 标题级别
+                    # 单个数字（如 1, 2, 7）→ 一级标题
+                    # 带一个点号（如 1.1, 7.1）→ 二级标题
+                    # 带两个点号（如 1.1.1, 7.2.1）→ 三级标题
+                    title_level = numbering.count('.') + 1
+                    # 限制最大标题级别为 6
+                    title_level = min(title_level, 6)
+        
+
+        
+        # 3. 以"附录"开头的内容
+        if not is_title and content.strip().startswith('附录'):
+            is_title = True
+            title_level = 1
+            title_text = content.strip()
+        
+        if is_title:
+            if title_text:
+                # 对于 type='title' 的情况，保留编号
+                if block_type == 'title':
+                    numbering = ""
+                    import re
+                    title_pattern = r'^(\d+(?:\.\d+)*)(?:\s*(.+))?$'
+                    match = re.match(title_pattern, content.strip())
+                    if match:
+                        numbering = match.group(1)
+                    md_content += f"{'#' * title_level} {numbering} {title_text}\n\n"
+                else:
+                    # 对于单独一行的序号，直接输出
+                    md_content += f"{'#' * title_level} {content.strip()}\n\n"
             else:
-                # 没有编号的标题默认为二级标题
-                md_content += f"## {content}\n\n"
-        elif block_type == 'text':
-            md_content += f"{content}\n\n"
-        elif block_type == 'image':
-            md_content += f"![图片]\n\n"
-        elif block_type == 'table':
-            md_content += f"```\n{content}\n```\n\n"
+                md_content += f"{'#' * title_level} {content.strip()}\n\n"
         else:
+            # 其他所有类型都当做正文处理
             md_content += f"{content}\n\n"
     
     return md_content
 
 
-def pdf_to_markdown(pdf_path, output_md_path=None):
+def init_model():
     """
-    将 PDF 文件转换为 Markdown 格式
-    
-    Args:
-        pdf_path: PDF 文件路径
-        output_md_path: 输出的 Markdown 文件路径，默认为 pdf_path + '.md'
+    初始化模型，返回 MinerUClient
+    只需初始化一次，可在多个 PDF 文件之间复用
     """
     # 设置 ModelScope 缓存目录
     os.environ["MODELSCOPE_CACHE"] = "./models"
@@ -78,6 +127,18 @@ def pdf_to_markdown(pdf_path, output_md_path=None):
         vllm_llm=llm
     )
     
+    return client
+
+
+def pdf_to_markdown(pdf_path, client, output_md_path=None):
+    """
+    将 PDF 文件转换为 Markdown 格式
+    
+    Args:
+        pdf_path: PDF 文件路径
+        client: 已初始化的 MinerUClient
+        output_md_path: 输出的 Markdown 文件路径，默认为 pdf_path + '.md'
+    """
     # 设置输出路径
     if output_md_path is None:
         output_md_path = os.path.splitext(pdf_path)[0] + '.md'
@@ -104,11 +165,22 @@ def pdf_to_markdown(pdf_path, output_md_path=None):
         # 提取内容
         extracted_blocks = client.two_step_extract(image)
         
+        # 判断是否跳过：前5页且包含"前言"
+        if page_num <= 5:
+            page_text = ""
+            for block in extracted_blocks:
+                content = block.get('content', '')
+                if content:
+                    page_text += content
+            if "前言" in page_text:
+                print(f"跳过第 {page_num} 页（包含'前言'）")
+                continue
+        
         # 转换为 Markdown
         md_content = extract_blocks_to_markdown(extracted_blocks)
         
         # 添加页码分隔
-        all_md_content += f"\n\n---\n\n## 第 {page_num} 页\n\n"
+        # all_md_content += f"\n\n---page {page_num}---\n\n"
         all_md_content += md_content
         
         print(f"第 {page_num} 页处理完成")
@@ -124,5 +196,28 @@ def pdf_to_markdown(pdf_path, output_md_path=None):
 
 
 if __name__ == "__main__":
-    pdf_path = "docs/TBT1917-2023FDIS+.pdf"
-    pdf_to_markdown(pdf_path)
+    # 获取 docs 目录下所有 PDF 文件
+    pdf_files = glob.glob("docs/*.pdf")
+    
+    if not pdf_files:
+        print("未找到任何 PDF 文件")
+    else:
+        print(f"找到 {len(pdf_files)} 个 PDF 文件")
+        
+        # 只初始化一次模型，避免重复占用 GPU 内存
+        print("\n正在初始化模型...")
+        client = init_model()
+        print("模型初始化完成！")
+        
+        for i, pdf_path in enumerate(pdf_files, 1):
+            print(f"\n{'='*50}")
+            print(f"正在处理第 {i}/{len(pdf_files)} 个文件: {pdf_path}")
+            print(f"{'='*50}")
+            try:
+                pdf_to_markdown(pdf_path, client)
+            except Exception as e:
+                print(f"处理 {pdf_path} 时出错: {e}")
+        
+        print(f"\n{'='*50}")
+        print("所有文件处理完成！")
+        print(f"{'='*50}")
