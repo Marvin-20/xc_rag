@@ -1,2 +1,5 @@
 docs/
 models/
+*.pyc
+*.db
+*.xlsx
